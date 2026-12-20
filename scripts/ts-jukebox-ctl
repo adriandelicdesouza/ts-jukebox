@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG_FILE="${HOME}/.local/state/ts-jukebox-restart.log"
+CRON_TAG="# ts-jukebox-daily-restart"
+CRON_LINE="0 4 * * * cd ${REPO_DIR} && docker compose restart ts-jukebox >> ${LOG_FILE} 2>&1 ${CRON_TAG}"
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") <command>
+
+Commands:
+  start              Start the bot container in the background
+  stop               Stop the bot container
+  restart            Restart the bot container now
+  status             Show container status and daily restart schedule
+  logs               Tail bot logs
+  enable-schedule    Enable daily 4:00 AM restart cron job
+  disable-schedule   Disable daily 4:00 AM restart cron job
+EOF
+}
+
+case "${1:-}" in
+  start)
+    cd "$REPO_DIR"
+    docker compose up -d --build
+    ;;
+  stop)
+    cd "$REPO_DIR"
+    docker compose down
+    ;;
+  restart)
+    cd "$REPO_DIR"
+    docker compose restart ts-jukebox
+    ;;
+  status)
+    cd "$REPO_DIR"
+    docker compose ps
+    echo "--- Daily 4:00 AM Restart Schedule ---"
+    (crontab -l 2>/dev/null | grep -F "$CRON_TAG") || echo "Disabled"
+    ;;
+  logs)
+    cd "$REPO_DIR"
+    docker compose logs -f --tail=100 ts-jukebox
+    ;;
+  enable-schedule)
+    mkdir -p "$(dirname "$LOG_FILE")"
+    (crontab -l 2>/dev/null | grep -vF "$CRON_TAG" || true; echo "$CRON_LINE") | crontab -
+    echo "Enabled daily 4:00 AM restart."
+    ;;
+  disable-schedule)
+    (crontab -l 2>/dev/null | grep -vF "$CRON_TAG" || true) | crontab -
+    echo "Disabled daily 4:00 AM restart."
+    ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac

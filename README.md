@@ -42,6 +42,20 @@ cd ts-jukebox
 TS_PASSWORD="your-server-password" docker compose up -d --build
 ```
 
+### Service Controls & Daily 4:00 AM Restart
+
+Use `scripts/ts-jukebox-ctl` (or `make`) to manage the always-on container and daily 4:00 AM restart cron job:
+
+```bash
+./scripts/ts-jukebox-ctl start             # Build and start in background (restart: unless-stopped)
+./scripts/ts-jukebox-ctl stop              # Stop container
+./scripts/ts-jukebox-ctl restart           # Restart now
+./scripts/ts-jukebox-ctl status            # Show container + cron schedule status
+./scripts/ts-jukebox-ctl logs              # Tail live logs
+./scripts/ts-jukebox-ctl enable-schedule   # Enable daily 4:00 AM restart
+./scripts/ts-jukebox-ctl disable-schedule  # Disable daily 4:00 AM restart
+```
+
 ## Native Build
 
 Requires Rust, `ffmpeg`, and `yt-dlp` in `PATH`:
