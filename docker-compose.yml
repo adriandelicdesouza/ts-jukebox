@@ -1,0 +1,15 @@
+services:
+  ts-jukebox:
+    build: .
+    container_name: ts-jukebox
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      TS_ADDRESS: "127.0.0.1:9987"
+      TS_PASSWORD: "${TS_PASSWORD:-}"
+      TS_NAME: "ts-jukebox"
+      TS_VOLUME: "50"
+      TS_PREFIX: "!"
+      RUST_LOG: "info"
+    volumes:
+      - ./data:/data
