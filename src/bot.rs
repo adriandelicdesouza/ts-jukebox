@@ -1,6 +1,7 @@
 use crate::audio::{self, PlaybackControl};
 use crate::commands::{self, Command};
 use crate::config::Config;
+use crate::http::{self, ApiState};
 use crate::queue::{PlaybackQueue, Track};
 use crate::ytdlp;
 use anyhow::{bail, Context, Result};
@@ -16,7 +17,7 @@ use tsclientlib::{
 };
 use tsproto_packets::packets::OutPacket;
 
-enum BotAction {
+pub enum BotAction {
     Reply {
         target: MessageTarget,
         text: String,
@@ -24,11 +25,14 @@ enum BotAction {
     Enqueue {
         target: MessageTarget,
         tracks: Vec<Track>,
+        /// Insert at the front of the queue (playnext) instead of the back.
+        front: bool,
     },
     StartNextTrack {
         track: Track,
     },
     TrackFinished,
+    SetNickname(Option<String>),
 }
 
 pub async fn run(config: Config, identity: Identity) -> Result<()> {
@@ -71,9 +75,22 @@ pub async fn run(config: Config, identity: Identity) -> Result<()> {
     let volume_pct = Arc::new(std::sync::atomic::AtomicU16::new(config.volume.min(200)));
     let last_reply_target: Arc<Mutex<MessageTarget>> =
         Arc::new(Mutex::new(MessageTarget::Channel));
+    let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let (audio_tx, mut audio_rx) = mpsc::channel::<OutPacket>(32);
     let (action_tx, mut action_rx) = mpsc::channel::<BotAction>(64);
+
+    tokio::spawn(http::serve(
+        config.http_addr.clone(),
+        ApiState {
+            queue: queue.clone(),
+            active_control: active_control.clone(),
+            volume_pct: volume_pct.clone(),
+            action_tx: action_tx.clone(),
+            ytdlp_bin: config.ytdlp_bin.clone(),
+            last_error: last_error.clone(),
+        },
+    ));
 
     let default_channel: ChannelId = {
         let state = con.get_state()?;
@@ -83,6 +100,9 @@ pub async fn run(config: Config, identity: Identity) -> Result<()> {
             .map(|c| c.channel)
             .unwrap_or(ChannelId(1))
     };
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("failed to register SIGTERM handler")?;
 
     loop {
         let mut events = con.events();
@@ -102,6 +122,7 @@ pub async fn run(config: Config, identity: Identity) -> Result<()> {
                                     other => other,
                                 };
                                 if let Some(cmd) = commands::parse_command(&config.prefix, &message) {
+                                    info!("Chat command from '{}': {:?}", invoker.name, cmd);
                                     *last_reply_target.lock().await = reply_target;
                                     handle_command(
                                         &mut con,
@@ -141,13 +162,19 @@ pub async fn run(config: Config, identity: Identity) -> Result<()> {
                     BotAction::Reply { target, text } => {
                         send_reply(&mut con, target, &text);
                     }
-                    BotAction::Enqueue { target, tracks } => {
+                    BotAction::Enqueue { target, tracks, front } => {
+                        *last_reply_target.lock().await = target;
+                        *last_error.lock().await = None;
                         let count = tracks.len();
                         let first_title = tracks.first().map(|t| t.title.clone()).unwrap_or_default();
                         let mut q = queue.lock().await;
                         let was_idle = q.current.is_none();
-                        for t in tracks {
-                            q.enqueue(t);
+                        if front {
+                            q.enqueue_front(tracks);
+                        } else {
+                            for t in tracks {
+                                q.enqueue(t);
+                            }
                         }
                         if was_idle {
                             if let Some(next) = q.advance() {
@@ -158,15 +185,16 @@ pub async fn run(config: Config, identity: Identity) -> Result<()> {
                                 }
                             }
                         } else if count == 1 {
-                            send_reply(&mut con, target, &format!("Queued: {first_title}"));
+                            let label = if front { "Queued next" } else { "Queued" };
+                            send_reply(&mut con, target, &format!("{label}: {first_title}"));
                         } else {
-                            send_reply(&mut con, target, &format!("Queued {count} tracks."));
+                            let label = if front { "Queued next" } else { "Queued" };
+                            send_reply(&mut con, target, &format!("{label} {count} tracks."));
                         }
                     }
                     BotAction::StartNextTrack { track } => {
                         let reply_target = *last_reply_target.lock().await;
                         start_track_playback(
-                            &mut con,
                             &config,
                             track,
                             reply_target,
@@ -174,6 +202,7 @@ pub async fn run(config: Config, identity: Identity) -> Result<()> {
                             &volume_pct,
                             &audio_tx,
                             &action_tx,
+                            &last_error,
                         ).await;
                     }
                     BotAction::TrackFinished => {
@@ -183,13 +212,26 @@ pub async fn run(config: Config, identity: Identity) -> Result<()> {
                             let _ = action_tx.send(BotAction::StartNextTrack { track: next }).await;
                         } else {
                             *active_control.lock().await = None;
+                            set_bot_nickname(&mut con, &config.name);
                         }
+                    }
+                    BotAction::SetNickname(name) => {
+                        let target = name.as_deref().unwrap_or(&config.name);
+                        set_bot_nickname(&mut con, target);
                     }
                 }
             }
             _ = tokio::signal::ctrl_c() => {
                 drop(events);
-                info!("Shutting down...");
+                info!("Shutting down (SIGINT)...");
+                if let Some(ctrl) = active_control.lock().await.take() {
+                    ctrl.stop();
+                }
+                break;
+            }
+            _ = sigterm.recv() => {
+                drop(events);
+                info!("Shutting down (SIGTERM)...");
                 if let Some(ctrl) = active_control.lock().await.take() {
                     ctrl.stop();
                 }
@@ -217,8 +259,10 @@ async fn handle_command(
     volume_pct: &Arc<std::sync::atomic::AtomicU16>,
     action_tx: &mpsc::Sender<BotAction>,
 ) {
+    // playnext inserts resolved tracks at the front; play appends to the back.
+    let front = matches!(cmd, Command::PlayNext(_));
     match cmd {
-        Command::Play(query) => {
+        Command::Play(query) | Command::PlayNext(query) => {
             send_reply(con, reply_target, &format!("Searching: {query}"));
             let ytdlp_bin = config.ytdlp_bin.clone();
             let requester = invoker_name.to_string();
@@ -230,6 +274,7 @@ async fn handle_command(
                             .send(BotAction::Enqueue {
                                 target: reply_target,
                                 tracks,
+                                front,
                             })
                             .await;
                     }
@@ -256,6 +301,7 @@ async fn handle_command(
                     .send(BotAction::StartNextTrack { track: next })
                     .await;
             } else {
+                set_bot_nickname(con, &config.name);
                 send_reply(con, reply_target, "Skipped. Queue is now empty.");
             }
         }
@@ -264,6 +310,7 @@ async fn handle_command(
                 ctrl.stop();
             }
             queue.lock().await.clear();
+            set_bot_nickname(con, &config.name);
             send_reply(con, reply_target, "Playback stopped and queue cleared.");
         }
         Command::Pause => {
@@ -279,6 +326,32 @@ async fn handle_command(
                 ctrl.paused
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 send_reply(con, reply_target, "Resumed.");
+            } else {
+                send_reply(con, reply_target, "Nothing is playing.");
+            }
+        }
+        Command::Seek(target) => {
+            let ctrl = active_control.lock().await.clone();
+            if let Some(ctrl) = ctrl {
+                let duration_secs = queue
+                    .lock()
+                    .await
+                    .current
+                    .as_ref()
+                    .and_then(|t| t.duration_secs);
+                match commands::resolve_seek_position(ctrl.position_secs(), duration_secs, target) {
+                    Ok(secs) => {
+                        ctrl.seek_to_secs(secs);
+                        send_reply(
+                            con,
+                            reply_target,
+                            &format!("Seeked to {}.", crate::queue::format_secs(secs)),
+                        );
+                    }
+                    Err(msg) => {
+                        send_reply(con, reply_target, &msg);
+                    }
+                }
             } else {
                 send_reply(con, reply_target, "Nothing is playing.");
             }
@@ -310,21 +383,39 @@ async fn handle_command(
                     lines.push(format!("...and {} more", q.upcoming.len() - 10));
                 }
             }
+            let (total_secs, unknown) = q.total_upcoming_secs();
+            if !q.upcoming.is_empty() {
+                let mut total = format!("Total queued: {}", crate::queue::format_secs(total_secs));
+                if unknown > 0 {
+                    total.push_str(&format!(" (+{unknown} unknown)"));
+                }
+                lines.push(total);
+            }
             lines.push(format!("Loop: {}", q.loop_mode.label()));
             send_reply(con, reply_target, &lines.join("\n"));
         }
         Command::NowPlaying => {
+            let pos = active_control
+                .lock()
+                .await
+                .as_ref()
+                .map(|c| c.position_secs());
             let q = queue.lock().await;
             if let Some(cur) = &q.current {
+                let timing = match pos {
+                    Some(p) => format!(
+                        "{} / {}",
+                        crate::queue::format_secs(p),
+                        cur.format_duration()
+                    ),
+                    None => cur.format_duration(),
+                };
                 send_reply(
                     con,
                     reply_target,
                     &format!(
                         "Now playing: {} [{}] (requested by {}) - {}",
-                        cur.title,
-                        cur.format_duration(),
-                        cur.requested_by,
-                        cur.webpage_url
+                        cur.title, timing, cur.requested_by, cur.webpage_url
                     ),
                 );
             } else {
@@ -336,6 +427,7 @@ async fn handle_command(
             send_reply(con, reply_target, &format!("Volume: {v}%"));
         }
         Command::Volume(Some(v)) => {
+            let v = v.min(200);
             volume_pct.store(v, std::sync::atomic::Ordering::Relaxed);
             if let Some(ctrl) = active_control.lock().await.as_ref() {
                 ctrl.set_volume(v);
@@ -369,6 +461,17 @@ async fn handle_command(
                 &format!("Loop mode: {}", q.loop_mode.label()),
             );
         }
+        Command::Bump(idx) => {
+            let moved = queue.lock().await.bump(idx);
+            match moved {
+                Some(track) => send_reply(
+                    con,
+                    reply_target,
+                    &format!("Moved #{idx} to the front: {}", track.title),
+                ),
+                None => send_reply(con, reply_target, &format!("No track at position #{idx}.")),
+            }
+        }
         Command::Remove(idx) => {
             if let Some(removed) = queue.lock().await.remove(idx) {
                 send_reply(
@@ -388,7 +491,6 @@ async fn handle_command(
 
 #[allow(clippy::too_many_arguments)]
 async fn start_track_playback(
-    con: &mut Connection,
     config: &Config,
     track: Track,
     reply_target: MessageTarget,
@@ -396,6 +498,7 @@ async fn start_track_playback(
     volume_pct: &Arc<std::sync::atomic::AtomicU16>,
     audio_tx: &mpsc::Sender<OutPacket>,
     action_tx: &mpsc::Sender<BotAction>,
+    last_error: &Arc<Mutex<Option<String>>>,
 ) {
     if let Some(prev) = active_control.lock().await.take() {
         prev.stop();
@@ -405,38 +508,83 @@ async fn start_track_playback(
     let ctrl = PlaybackControl::new(vol);
     *active_control.lock().await = Some(ctrl.clone());
 
-    send_reply(
-        con,
-        reply_target,
-        &format!(
-            "Now playing: {} [{}] (requested by {})",
-            track.title,
-            track.format_duration(),
-            track.requested_by
-        ),
-    );
-
     let ytdlp_bin = config.ytdlp_bin.clone();
     let ffmpeg_bin = config.ffmpeg_bin.clone();
     let audio_tx = audio_tx.clone();
     let action_tx = action_tx.clone();
+    let last_error = last_error.clone();
 
+    info!("Starting track '{}' ({})", track.title, track.webpage_url);
     tokio::spawn(async move {
         match ytdlp::resolve_stream_url(&ytdlp_bin, &track.webpage_url).await {
             Ok(stream_url) => {
-                match audio::stream_track_audio(ffmpeg_bin, stream_url, ctrl.clone(), audio_tx)
-                    .await
-                {
+                if ctrl.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                *last_error.lock().await = None;
+                let _ = action_tx
+                    .send(BotAction::SetNickname(Some(format_playing_nickname(
+                        &track.title,
+                    ))))
+                    .await;
+                let _ = action_tx
+                    .send(BotAction::Reply {
+                        target: reply_target,
+                        text: format!(
+                            "Now playing: {} [{}] (requested by {})",
+                            track.title,
+                            track.format_duration(),
+                            track.requested_by
+                        ),
+                    })
+                    .await;
+
+                let mut play_res = audio::stream_track_audio(
+                    ffmpeg_bin.clone(),
+                    audio::StreamInput::Direct(stream_url),
+                    ctrl.clone(),
+                    audio_tx.clone(),
+                )
+                .await;
+
+                if let Err(ref e) = play_res {
+                    if !ctrl.stopped.load(std::sync::atomic::Ordering::Relaxed)
+                        && e.to_string().contains("403")
+                    {
+                        warn!(
+                            "Audio stream returned 403 for '{}', falling back to yt-dlp pipe...",
+                            track.title
+                        );
+                        let pos = ctrl.position_secs();
+                        if pos > 0 {
+                            ctrl.seek_to_secs(pos);
+                        }
+                        play_res = audio::stream_track_audio(
+                            ffmpeg_bin,
+                            audio::StreamInput::YtDlpPipe {
+                                ytdlp_bin,
+                                webpage_url: track.webpage_url.clone(),
+                            },
+                            ctrl.clone(),
+                            audio_tx,
+                        )
+                        .await;
+                    }
+                }
+
+                match play_res {
                     Ok(true) => {
                         let _ = action_tx.send(BotAction::TrackFinished).await;
                     }
                     Ok(false) => {}
                     Err(e) => {
                         error!("Audio playback failed for '{}': {e:#}", track.title);
+                        let msg = format!("Playback error for {}: {e}", track.title);
+                        *last_error.lock().await = Some(msg.clone());
                         let _ = action_tx
                             .send(BotAction::Reply {
                                 target: reply_target,
-                                text: format!("Playback error for {}: {e}", track.title),
+                                text: msg,
                             })
                             .await;
                         let _ = action_tx.send(BotAction::TrackFinished).await;
@@ -444,11 +592,16 @@ async fn start_track_playback(
                 }
             }
             Err(e) => {
+                if ctrl.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 error!("Stream lookup failed for '{}': {e:#}", track.title);
+                let msg = format!("Failed to stream {}: {e}", track.title);
+                *last_error.lock().await = Some(msg.clone());
                 let _ = action_tx
                     .send(BotAction::Reply {
                         target: reply_target,
-                        text: format!("Failed to stream {}: {e}", track.title),
+                        text: msg,
                     })
                     .await;
                 let _ = action_tx.send(BotAction::TrackFinished).await;
@@ -482,5 +635,50 @@ fn move_to_channel(con: &mut Connection, channel_id: ChannelId) {
     }));
     if let Err(e) = cmd.send(con) {
         warn!("Failed to move bot channel: {e}");
+    }
+}
+
+fn format_playing_nickname(title: &str) -> String {
+    const MAX_LEN: usize = 30;
+    let prefix = "♪ ";
+    let full = format!("{prefix}{}", title.trim());
+    if full.chars().count() <= MAX_LEN {
+        return full;
+    }
+    let truncated: String = full.chars().take(MAX_LEN - 1).collect();
+    format!("{truncated}…")
+}
+
+fn set_bot_nickname(con: &mut Connection, nickname: &str) {
+    let state = match con.get_state() {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to get connection state for nickname update: {e}");
+            return;
+        }
+    };
+    if state
+        .clients
+        .get(&state.own_client)
+        .is_some_and(|c| c.name == nickname)
+    {
+        return;
+    }
+    let cmd = state.client_update().set_name(nickname);
+    if let Err(e) = cmd.send(con) {
+        warn!("Failed to update bot nickname to '{nickname}': {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_playing_nickname;
+
+    #[test]
+    fn formats_and_truncates_nickname_to_30_chars() {
+        assert_eq!(format_playing_nickname("Short Song"), "♪ Short Song");
+        let long = format_playing_nickname("A Very Long Song Title That Exceeds Thirty Characters");
+        assert_eq!(long.chars().count(), 30);
+        assert!(long.ends_with('…'));
     }
 }

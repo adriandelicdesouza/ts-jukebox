@@ -48,4 +48,8 @@ pub struct Config {
     /// Path to ffmpeg binary.
     #[arg(long, env = "FFMPEG_BIN", default_value = "ffmpeg")]
     pub ffmpeg_bin: String,
+
+    /// Optional local HTTP control API bind address.
+    #[arg(long, env = "TS_HTTP_ADDR", default_value = "127.0.0.1:9876")]
+    pub http_addr: String,
 }

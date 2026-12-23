@@ -2,6 +2,7 @@ mod audio;
 mod bot;
 mod commands;
 mod config;
+mod http;
 mod queue;
 mod ytdlp;
 

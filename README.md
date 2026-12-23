@@ -8,7 +8,7 @@ Open-source TeamSpeak 3 & TeamSpeak 6 YouTube music bot written in Rust.
 
 - **TeamSpeak 3 & 6 compatible** — speaks the native TeamSpeak UDP voice protocol.
 - **YouTube search, URLs & playlists** — powered by `yt-dlp` and `ffmpeg`.
-- **Queue management** — `!play`, `!skip`, `!pause`, `!resume`, `!stop`, `!queue`, `!now`, `!shuffle`, `!loop`, `!remove`.
+- **Queue management** — `!play`, `!skip`, `!pause`, `!resume`, `!stop`, `!queue`, `!now`, `!shuffle`, `!loop`, `!remove`, `!playnext`, `!bump`.
 - **Volume control** — `!vol <0-200>` adjusts playback volume on the fly.
 - **Channel following** — `!come` moves the bot to your current channel; `!leave` returns it to its starting channel.
 - **Persistent identity** — automatically generates and saves `identity.txt` so the bot keeps its UID and server permissions across restarts.
@@ -20,9 +20,13 @@ Send commands in the channel chat or via private message to the bot:
 | Command | Alias | Description |
 | --- | --- | --- |
 | `!play <url or search>` | `!p` | Play or queue a YouTube video, playlist, or search query |
+| `!playnext <url or search>` | `!pn` | Queue a track to play right after the current one (queue order otherwise unchanged) |
 | `!skip` | `!s`, `!next` | Skip the current track |
 | `!pause` | — | Pause playback |
 | `!resume` | `!unpause` | Resume playback |
+| `!seek <time\|+sec\|-sec>` | `!jump` | Seek to timestamp (`1:30`, `90`) or offset (`+10`, `-30s`) |
+| `!ff [sec]` | `!fwd`, `!forward` | Seek forward (default `10s`) |
+| `!rw [sec]` | `!rew`, `!rewind` | Seek backward (default `10s`) |
 | `!stop` | — | Stop playback and clear the queue |
 | `!queue` | `!q` | Show the current track and upcoming queue |
 | `!now` | `!np` | Show details for the currently playing track |
@@ -30,6 +34,7 @@ Send commands in the channel chat or via private message to the bot:
 | `!shuffle` | — | Shuffle the upcoming queue |
 | `!loop` | `!repeat` | Cycle loop mode (`Off` → `Track` → `Queue`) |
 | `!remove <n>` | `!rm` | Remove track `#n` from the queue |
+| `!bump <n>` | — | Move track `#n` to the front of the queue (plays next) |
 | `!come` | `!join` | Move the bot into your current channel |
 | `!leave` | `!dc` | Return the bot to its default channel |
 | `!help` | `!h` | Print command list |

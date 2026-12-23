@@ -1,8 +1,9 @@
+use crate::ytdlp::ResolvedStream;
 use anyhow::{bail, Context, Result};
 use std::io::Read;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::time::{self, Duration, MissedTickBehavior};
 use tracing::{debug, warn};
@@ -14,6 +15,8 @@ pub struct PlaybackControl {
     pub paused: AtomicBool,
     pub stopped: AtomicBool,
     pub volume_pct: AtomicU16,
+    pub elapsed_ms: AtomicU64,
+    pub pending_seek_ms: Mutex<Option<u64>>,
     pub restart_notify: tokio::sync::Notify,
 }
 
@@ -23,12 +26,26 @@ impl PlaybackControl {
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             volume_pct: AtomicU16::new(volume_pct.min(200)),
+            elapsed_ms: AtomicU64::new(0),
+            pending_seek_ms: Mutex::new(None),
             restart_notify: tokio::sync::Notify::new(),
         })
     }
 
+    pub fn position_secs(&self) -> u64 {
+        self.elapsed_ms.load(Ordering::Relaxed) / 1000
+    }
+
     pub fn set_volume(&self, pct: u16) {
         self.volume_pct.store(pct.min(200), Ordering::Relaxed);
+        self.restart_notify.notify_one();
+    }
+
+    /// Seek to an absolute timestamp in seconds, restarting the decoder at that offset.
+    pub fn seek_to_secs(&self, secs: u64) {
+        let target_ms = secs.saturating_mul(1000);
+        self.elapsed_ms.store(target_ms, Ordering::Relaxed);
+        *self.pending_seek_ms.lock().unwrap() = Some(target_ms);
         self.restart_notify.notify_one();
     }
 
@@ -38,12 +55,48 @@ impl PlaybackControl {
     }
 }
 
-/// Stream a direct audio URL as 20ms `OpusMusic` TeamSpeak packets.
+/// Input source for [`stream_track_audio`].
+#[derive(Debug, Clone)]
+pub enum StreamInput {
+    /// Direct stream URL and HTTP headers passed to `ffmpeg`.
+    Direct(ResolvedStream),
+    /// Pipe audio bytes from `yt-dlp -o -` into `ffmpeg -i pipe:0`.
+    YtDlpPipe {
+        ytdlp_bin: String,
+        webpage_url: String,
+    },
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0
+            .take()
+            .expect("child already waited")
+            .wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+/// Stream an audio source as 20ms `OpusMusic` TeamSpeak packets.
 ///
 /// Returns `Ok(true)` if the track finished naturally, `Ok(false)` if stopped early.
 pub async fn stream_track_audio(
     ffmpeg_bin: String,
-    stream_url: String,
+    stream: StreamInput,
     control: Arc<PlaybackControl>,
     packet_tx: mpsc::Sender<OutPacket>,
 ) -> Result<bool> {
@@ -54,6 +107,11 @@ pub async fn stream_track_audio(
             return Ok(false);
         }
 
+        if let Some(seek_ms) = control.pending_seek_ms.lock().unwrap().take() {
+            elapsed_ms = seek_ms;
+        }
+        control.elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
+
         let volume = f32::from(control.volume_pct.load(Ordering::Relaxed)) / 100.0;
         let seek_secs = elapsed_ms as f64 / 1000.0;
 
@@ -61,12 +119,12 @@ pub async fn stream_track_audio(
         let child_kill = Arc::new(AtomicBool::new(false));
         let child_kill_reader = child_kill.clone();
         let ffmpeg_bin_clone = ffmpeg_bin.clone();
-        let url_clone = stream_url.clone();
+        let stream_clone = stream.clone();
 
         let reader_handle = tokio::task::spawn_blocking(move || {
             decode_to_ogg_opus(
                 &ffmpeg_bin_clone,
-                &url_clone,
+                &stream_clone,
                 seek_secs,
                 volume,
                 frame_tx,
@@ -94,6 +152,11 @@ pub async fn stream_track_audio(
                             child_kill.store(true, Ordering::Relaxed);
                             break;
                         }
+                        if control.pending_seek_ms.lock().unwrap().is_some() {
+                            restart_requested = true;
+                            child_kill.store(true, Ordering::Relaxed);
+                            break;
+                        }
                     }
                 }
                 continue;
@@ -104,6 +167,7 @@ pub async fn stream_track_audio(
                     match frame_rx.recv().await {
                         Some(frame) => {
                             elapsed_ms += 20;
+                            control.elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
                             let packet = OutAudio::new(&AudioData::C2S {
                                 id: 0,
                                 codec: CodecType::OpusMusic,
@@ -130,21 +194,24 @@ pub async fn stream_track_audio(
             }
         }
 
-        match reader_handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if !child_kill.load(Ordering::Relaxed) => {
-                warn!("ffmpeg/ogg decoder error: {e:#}");
-            }
-            Ok(Err(_)) => {}
-            Err(e) => warn!("decoder task join error: {e}"),
-        }
+        drop(frame_rx);
+        let reader_res = reader_handle.await;
 
         if control.stopped.load(Ordering::Relaxed) {
             return Ok(false);
         }
         if restart_requested {
-            debug!("restarting ffmpeg at {:.2}s for volume update", elapsed_ms as f64 / 1000.0);
+            match reader_res {
+                Ok(Ok(())) | Ok(Err(_)) => {}
+                Err(e) => warn!("decoder task join error during restart: {e}"),
+            }
+            debug!("restarting ffmpeg at {:.2}s", elapsed_ms as f64 / 1000.0);
             continue;
+        }
+        match reader_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(e) => bail!("decoder task join error: {e}"),
         }
         if finished_naturally {
             return Ok(true);
@@ -154,32 +221,93 @@ pub async fn stream_track_audio(
 
 fn decode_to_ogg_opus(
     ffmpeg_bin: &str,
-    stream_url: &str,
+    stream: &StreamInput,
     seek_secs: f64,
     volume: f32,
     frame_tx: mpsc::Sender<Vec<u8>>,
     stop_flag: &AtomicBool,
 ) -> Result<()> {
     let mut cmd = std::process::Command::new(ffmpeg_bin);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "5",
-    ]);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
 
-    if seek_secs > 0.1 {
-        cmd.args(["-ss", &format!("{seek_secs:.2}")]);
+    let mut ytdlp_guard = ChildGuard(None);
+    let mut ytdlp_stderr_handle = None;
+
+    match stream {
+        StreamInput::Direct(resolved) => {
+            cmd.args([
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
+            ]);
+
+            if let Some(ua) = &resolved.user_agent {
+                cmd.args(["-user_agent", ua]);
+            }
+            if !resolved.headers.is_empty() {
+                let joined: String = resolved
+                    .headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}\r\n"))
+                    .collect();
+                cmd.args(["-headers", &joined]);
+            }
+
+            if seek_secs > 0.1 {
+                cmd.args(["-ss", &format!("{seek_secs:.2}")]);
+            }
+
+            cmd.args(["-i", &resolved.url]);
+        }
+        StreamInput::YtDlpPipe {
+            ytdlp_bin,
+            webpage_url,
+        } => {
+            let mut yt = std::process::Command::new(ytdlp_bin);
+            yt.args([
+                "--no-warnings",
+                "--no-playlist",
+                "--no-progress",
+                "-f",
+                "bestaudio/best",
+                "-o",
+                "-",
+            ]);
+            if let Some(cookies) = crate::ytdlp::cookies_path() {
+                yt.arg("--cookies").arg(cookies);
+            }
+            yt.arg(webpage_url)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut yt_child = yt
+                .spawn()
+                .with_context(|| format!("failed to spawn {ytdlp_bin}"))?;
+            let yt_stdout = yt_child
+                .stdout
+                .take()
+                .context("yt-dlp stdout missing")?;
+            ytdlp_stderr_handle = yt_child.stderr.take().map(|mut err| {
+                std::thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = err.read_to_string(&mut buf);
+                    buf
+                })
+            });
+            ytdlp_guard = ChildGuard(Some(yt_child));
+
+            cmd.stdin(Stdio::from(yt_stdout));
+            cmd.args(["-i", "pipe:0"]);
+            if seek_secs > 0.1 {
+                cmd.args(["-ss", &format!("{seek_secs:.2}")]);
+            }
+        }
     }
 
     cmd.args([
-        "-i",
-        stream_url,
         "-vn",
         "-ac",
         "2",
@@ -204,8 +332,16 @@ fn decode_to_ogg_opus(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().with_context(|| format!("failed to spawn {ffmpeg_bin}"))?;
-    let mut stdout = child.stdout.take().context("ffmpeg stdout missing")?;
+    let mut child_raw = cmd.spawn().with_context(|| format!("failed to spawn {ffmpeg_bin}"))?;
+    let mut stdout = child_raw.stdout.take().context("ffmpeg stdout missing")?;
+    let stderr_handle = child_raw.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let mut child = ChildGuard(Some(child_raw));
 
     let mut packet_index = 0u64;
     let mut current_packet = Vec::new();
@@ -216,15 +352,15 @@ fn decode_to_ogg_opus(
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill_and_wait();
+                ytdlp_guard.kill_and_wait();
                 return Err(e).context("error reading ogg page header from ffmpeg");
             }
         }
 
         if &header[0..4] != b"OggS" {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill_and_wait();
+            ytdlp_guard.kill_and_wait();
             bail!("invalid OggS page header from ffmpeg");
         }
 
@@ -248,8 +384,8 @@ fn decode_to_ogg_opus(
                 // Skip OpusHead and OpusTags header packets.
                 if packet_index >= 2 && !pkt.is_empty() {
                     if frame_tx.blocking_send(pkt).is_err() {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        child.kill_and_wait();
+                        ytdlp_guard.kill_and_wait();
                         return Ok(());
                     }
                 }
@@ -258,7 +394,44 @@ fn decode_to_ogg_opus(
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    if stop_flag.load(Ordering::Relaxed) {
+        child.kill_and_wait();
+        ytdlp_guard.kill_and_wait();
+        return Ok(());
+    }
+
+    let status = child.wait().context("failed to wait for ffmpeg")?;
+    ytdlp_guard.kill_and_wait();
+    let stderr_msg = stderr_handle
+        .and_then(|h| h.join().ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let ytdlp_err = ytdlp_stderr_handle
+        .and_then(|h| h.join().ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let detail = [stderr_msg, ytdlp_err]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if detail.is_empty() {
+            bail!("ffmpeg exited with {status}");
+        }
+        bail!("ffmpeg exited with {status}: {detail}");
+    }
+    if packet_index == 0 {
+        let detail = [stderr_msg, ytdlp_err]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if detail.is_empty() {
+            bail!("ffmpeg produced no audio output");
+        }
+        bail!("ffmpeg produced no audio output: {detail}");
+    }
     Ok(())
 }
